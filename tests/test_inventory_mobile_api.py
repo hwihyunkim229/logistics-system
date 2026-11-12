@@ -24,6 +24,7 @@ from app.routers.inventory import (
     upload_inventory_lot_excel,
     inventory_move_in,
     inventory_move_out,
+    update_inventory_field,
 )
 
 
@@ -72,6 +73,20 @@ class InventoryMobileApiTests(unittest.TestCase):
             InventoryMovementRequest(ids=[], qty=1)
         with self.assertRaises(ValidationError):
             InventoryMovementRequest(ids=[self.item.id], qty=0)
+
+    def test_unchanged_manual_quantity_does_not_create_movement(self):
+        operation = update_inventory_field(
+            request_with_session(),
+            {"id": self.item.id, "field": "qty", "value": "10"},
+            self.db,
+        )
+        with self.assertRaises(StopIteration) as completed:
+            operation.send(None)
+        result = completed.exception.value
+
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.db.query(InventoryMovement).count(), 0)
+        self.assertEqual(self.db.get(Inventory, self.item.id).qty, 10)
 
     def test_mobile_item_search_returns_inventory_id_and_fields(self):
         result = inventory_mobile_items(

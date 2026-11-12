@@ -1278,6 +1278,10 @@ async function uploadLotExcel(){
 }
 
 document.querySelectorAll(".editable-cell").forEach(cell => {
+    cell.addEventListener("focus", function(){
+        this.dataset.originalValue = this.innerText.trim();
+    });
+
     cell.addEventListener("blur", async function(){
         const field = this.dataset.field;
         let value = this.innerText.trim();
@@ -1285,6 +1289,10 @@ document.querySelectorAll(".editable-cell").forEach(cell => {
         if(field === "qty" && (value === "" || isNaN(value))){
             wfAlert("숫자만 입력 가능합니다.");
             location.reload();
+            return;
+        }
+
+        if(value === (this.dataset.originalValue ?? "")){
             return;
         }
 

@@ -1276,6 +1276,9 @@ async def update_inventory_field(
         except (TypeError, ValueError):
             return JSONResponse({"status": "error", "message": "숫자만 입력 가능합니다."}, status_code=400)
 
+        if value == (old_value or 0):
+            return JSONResponse({"status": "success", "changed": False})
+
         db.add(
             InventoryMovement(
                 item_code=item.item_code,
@@ -1288,6 +1291,8 @@ async def update_inventory_field(
                 source="manual_edit"
             )
         )
+    elif (value or "") == (old_value or ""):
+        return JSONResponse({"status": "success", "changed": False})
 
     setattr(item, field, value)
 
@@ -1322,10 +1327,15 @@ async def bulk_update_inventory_qty(
 
     items = db.query(Inventory).filter(Inventory.id.in_(ids)).all()
 
+    changed_items = []
     for item in items:
 
         old_qty = item.qty or 0
+        if qty == old_qty:
+            continue
+
         item.qty = qty
+        changed_items.append(item)
 
         db.add(
             InventoryMovement(
@@ -1346,11 +1356,11 @@ async def bulk_update_inventory_qty(
         user=current_user(request),
         product=INVENTORY_LOG_PRODUCT,
         action="INVENTORY_BULK_UPDATE_QTY",
-        serial=summarize_items(items),
-        detail=f"수불 재고 수량 일괄 변경: {len(items)}건 -> {qty} EA"
+        serial=summarize_items(changed_items),
+        detail=f"수불 재고 수량 일괄 변경: {len(changed_items)}건 -> {qty} EA"
     )
 
-    return JSONResponse({"status": "success"})
+    return JSONResponse({"status": "success", "changed": len(changed_items)})
 
 @router.post("/inventory/bulk-update-note")
 async def bulk_update_inventory_note(
