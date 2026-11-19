@@ -22,6 +22,10 @@ from app.utils.logger import save_log
 from app.utils.downloads import download_content_disposition
 from app.utils.item_codes import normalize_item_code
 from app.utils.timezone import format_kst, kst_to_utc_naive, utc_now_naive
+from app.utils.inventory_excel import (
+    format_inventory_sheet,
+    merge_detail_groups,
+)
 
 router = APIRouter()
 
@@ -1742,27 +1746,34 @@ def download_inventory_excel(request: Request, db: Session = Depends(get_db)):
     for lot_row in lot_rows:
         lots_by_inventory.setdefault(lot_row.inventory_id, []).append(lot_row)
 
-    data = []
+    summary_data = []
+    detail_data = []
+    detail_group_ranges = []
     for row in rows:
-        base = {
-            "품목코드": row.item_code,
-            "품명": row.item_name,
-            "구분": row.category,
-            "창고구분": row.warehouse_type,
-            "Grade": row.grade,
-            "Rev": row.rev,
+        item_lots = (
+            [lot for lot in lots_by_inventory.get(row.id, []) if (lot.qty or 0) > 0]
+            if row.category == "원자재" else []
+        )
+        tracked_qty = sum(lot.qty or 0 for lot in item_lots)
+        unclassified_qty = max((row.qty or 0) - tracked_qty, 0) if row.category == "원자재" else 0
+        summary_data.append({
+            "품목코드": row.item_code, "품명": row.item_name,
+            "구분": row.category, "창고구분": row.warehouse_type,
+            "Grade": row.grade, "Rev": row.rev,
+            "전체수량": row.qty or 0,
+            "LOT 수": len(item_lots) if row.category == "원자재" else "",
+            "LOT 관리수량": tracked_qty if row.category == "원자재" else "",
+            "미분류수량": unclassified_qty if row.category == "원자재" else "",
             "비고": row.note,
-        }
-        item_lots = lots_by_inventory.get(row.id, []) if row.category == "원자재" else []
-        if not item_lots:
-            data.append({**base, "LOT": row.lot, "최초 입고일자": "", "수량": row.qty})
-            continue
+        })
 
-        tracked_qty = 0
+        if row.category != "원자재":
+            continue
+        start_row = len(detail_data) + 2
         for lot_row in item_lots:
-            tracked_qty += lot_row.qty or 0
-            data.append({
-                **base,
+            detail_data.append({
+                "품목코드": row.item_code, "품명": row.item_name,
+                "창고구분": row.warehouse_type, "Grade": row.grade, "Rev": row.rev,
                 "LOT": lot_row.lot,
                 "최초 입고일자": (
                     lot_row.first_received_date.strftime("%Y-%m-%d")
@@ -1770,22 +1781,32 @@ def download_inventory_excel(request: Request, db: Session = Depends(get_db)):
                 ),
                 "수량": lot_row.qty or 0,
             })
-        unclassified_qty = max((row.qty or 0) - tracked_qty, 0)
         if unclassified_qty:
-            data.append({**base, "LOT": "", "최초 입고일자": "", "수량": unclassified_qty})
+            detail_data.append({
+                "품목코드": row.item_code, "품명": row.item_name,
+                "창고구분": row.warehouse_type, "Grade": row.grade, "Rev": row.rev,
+                "LOT": "미분류(기초재고)", "최초 입고일자": "",
+                "수량": unclassified_qty,
+            })
+        if len(detail_data) + 1 >= start_row:
+            detail_group_ranges.append((start_row, len(detail_data) + 1))
 
-    df = pd.DataFrame(
-        data,
-        columns=[
-            "품목코드", "품명", "구분", "창고구분", "LOT",
-            "최초 입고일자", "Grade", "Rev", "수량", "비고",
-        ],
-    )
+    summary_df = pd.DataFrame(summary_data)
+    detail_df = pd.DataFrame(detail_data, columns=[
+        "품목코드", "품명", "창고구분", "Grade", "Rev",
+        "LOT", "최초 입고일자", "수량",
+    ])
 
     output = BytesIO()
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Inventory")
+        summary_df.to_excel(writer, index=False, sheet_name="재고 요약")
+        detail_df.to_excel(writer, index=False, sheet_name="원자재 LOT 상세")
+        summary_sheet = writer.sheets["재고 요약"]
+        detail_sheet = writer.sheets["원자재 LOT 상세"]
+        format_inventory_sheet(summary_sheet, quantity_headers=("전체수량", "LOT 수", "LOT 관리수량", "미분류수량"))
+        format_inventory_sheet(detail_sheet, quantity_headers=("수량",))
+        merge_detail_groups(detail_sheet, detail_group_ranges, merge_columns=5)
 
     output.seek(0)
 

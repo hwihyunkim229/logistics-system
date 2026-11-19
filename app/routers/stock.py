@@ -33,6 +33,10 @@ from app.utils.downloads import dated_filename, download_content_disposition
 from app.utils.item_codes import normalize_item_code
 from app.utils.timezone import format_kst
 from app.utils.timezone import utc_now_naive
+from app.utils.inventory_excel import (
+    format_inventory_sheet,
+    merge_detail_groups,
+)
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -746,28 +750,51 @@ def download_stock_excel(
     for lot_row in lot_rows:
         lots_by_stock.setdefault(lot_row.stock_id, []).append(lot_row)
 
-    rows = []
+    summary_rows = []
+    detail_rows = []
+    detail_group_ranges = []
     for item in items:
-        base = {"품목코드": item.item_code, "품명": item.item_name, "등급": item.grade, "Rev": item.rev, "구분": item.category}
-        item_lots = lots_by_stock.get(item.id, []) if item.category == "원자재" else []
-        if not item_lots:
-            rows.append({**base, "LOT": "", "최초 입고일자": "", "검사원": "", "수량": item.qty})
+        item_lots = (
+            [lot for lot in lots_by_stock.get(item.id, []) if (lot.qty or 0) > 0]
+            if item.category == "원자재" else []
+        )
+        tracked = sum(lot.qty or 0 for lot in item_lots)
+        unclassified = max((item.qty or 0) - tracked, 0) if item.category == "원자재" else 0
+        summary_rows.append({
+            "품목코드": item.item_code, "품명": item.item_name,
+            "등급": item.grade, "Rev": item.rev, "구분": item.category,
+            "전체수량": item.qty or 0,
+            "LOT 수": len(item_lots) if item.category == "원자재" else "",
+            "LOT 관리수량": tracked if item.category == "원자재" else "",
+            "미분류수량": unclassified if item.category == "원자재" else "",
+        })
+
+        if item.category != "원자재":
             continue
-        tracked = 0
+        start_row = len(detail_rows) + 2
         for lot_row in item_lots:
-            tracked += lot_row.qty or 0
-            rows.append({
-                **base,
+            detail_rows.append({
+                "품목코드": item.item_code, "품명": item.item_name,
+                "등급": item.grade, "Rev": item.rev,
                 "LOT": lot_row.lot,
                 "최초 입고일자": lot_row.first_received_date.isoformat() if lot_row.first_received_date else "",
                 "검사원": lot_row.inspector or "",
                 "수량": lot_row.qty or 0,
             })
-        unclassified = max((item.qty or 0) - tracked, 0)
         if unclassified:
-            rows.append({**base, "LOT": "", "최초 입고일자": "", "검사원": "", "수량": unclassified})
+            detail_rows.append({
+                "품목코드": item.item_code, "품명": item.item_name,
+                "등급": item.grade, "Rev": item.rev,
+                "LOT": "미분류(기초재고)", "최초 입고일자": "",
+                "검사원": "", "수량": unclassified,
+            })
+        if len(detail_rows) + 1 >= start_row:
+            detail_group_ranges.append((start_row, len(detail_rows) + 1))
 
-    df = pd.DataFrame(rows)
+    summary_df = pd.DataFrame(summary_rows)
+    detail_df = pd.DataFrame(detail_rows, columns=[
+        "품목코드", "품명", "등급", "Rev", "LOT", "최초 입고일자", "검사원", "수량"
+    ])
 
     output = BytesIO()
 
@@ -776,11 +803,13 @@ def download_stock_excel(
         engine="openpyxl"
     ) as writer:
 
-        df.to_excel(
-            writer,
-            index=False,
-            sheet_name="Stock"
-        )
+        summary_df.to_excel(writer, index=False, sheet_name="재고 요약")
+        detail_df.to_excel(writer, index=False, sheet_name="원자재 LOT 상세")
+        summary_sheet = writer.sheets["재고 요약"]
+        detail_sheet = writer.sheets["원자재 LOT 상세"]
+        format_inventory_sheet(summary_sheet, quantity_headers=("전체수량", "LOT 수", "LOT 관리수량", "미분류수량"))
+        format_inventory_sheet(detail_sheet, quantity_headers=("수량",))
+        merge_detail_groups(detail_sheet, detail_group_ranges, merge_columns=4)
 
     output.seek(0)
 
