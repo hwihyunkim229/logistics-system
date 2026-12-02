@@ -24,7 +24,7 @@ from app.models.item_master import ItemMaster
 from app.models.rental_category import RentalCategory
 from app.models.rental_movement import RentalMovement
 from app.models.rental_stock import RentalStock
-from app.utils.downloads import download_content_disposition
+from app.utils.downloads import download_content_disposition, set_excel_metadata
 from app.utils.logger import save_log
 
 router = APIRouter(prefix="/rental")
@@ -116,6 +116,7 @@ def xlsx(
         output,
         engine="openpyxl",
     ) as writer:
+        set_excel_metadata(writer.book, title=download_label or filename)
         pd.DataFrame(rows, columns=columns).to_excel(
             writer,
             index=False,

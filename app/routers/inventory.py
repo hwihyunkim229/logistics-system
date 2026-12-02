@@ -19,7 +19,7 @@ from app.models.inventory_lot import InventoryLot
 from app.models.item_master import ItemMaster
 from app.models.stock import Stock
 from app.utils.logger import save_log
-from app.utils.downloads import download_content_disposition
+from app.utils.downloads import download_content_disposition, set_excel_metadata
 from app.utils.item_codes import normalize_item_code
 from app.utils.timezone import format_kst, kst_to_utc_naive, utc_now_naive
 from app.utils.inventory_excel import (
@@ -83,6 +83,21 @@ def tracked_lot_qty(db, item_id):
         .scalar()
         or 0
     )
+
+
+def validate_total_qty_against_lots(db, item, total_qty, category=None):
+    """Reject totals that would make classified LOT stock exceed total stock."""
+    if total_qty < 0:
+        return "전체 수량은 0 이상이어야 합니다."
+    if (category or item.category) != "원자재":
+        return None
+    lot_qty = tracked_lot_qty(db, item.id)
+    if total_qty < lot_qty:
+        return (
+            f"전체 수량은 LOT 관리수량({lot_qty} EA)보다 작을 수 없습니다. "
+            "LOT별 수량을 먼저 조정해주세요."
+        )
+    return None
 
 
 def add_to_inventory_lot(db, item, lot, qty, first_received_date):
@@ -1280,6 +1295,13 @@ async def update_inventory_field(
         except (TypeError, ValueError):
             return JSONResponse({"status": "error", "message": "숫자만 입력 가능합니다."}, status_code=400)
 
+        validation_error = validate_total_qty_against_lots(db, item, value)
+        if validation_error:
+            return JSONResponse(
+                {"status": "error", "message": validation_error},
+                status_code=400,
+            )
+
         if value == (old_value or 0):
             return JSONResponse({"status": "success", "changed": False})
 
@@ -1330,6 +1352,17 @@ async def bulk_update_inventory_qty(
         )
 
     items = db.query(Inventory).filter(Inventory.id.in_(ids)).all()
+
+    violations = []
+    for item in items:
+        validation_error = validate_total_qty_against_lots(db, item, qty)
+        if validation_error:
+            violations.append(f"{item.item_code}: {validation_error}")
+    if violations:
+        return JSONResponse(
+            {"status": "error", "message": "\n".join(violations[:10])},
+            status_code=400,
+        )
 
     changed_items = []
     for item in items:
@@ -1438,7 +1471,7 @@ def inventory_history(
     per_page = 50
 
     query = db.query(InventoryMovement)
-    if movement_type in {"IN", "OUT"}:
+    if movement_type in {"IN", "OUT", "ADJUST"}:
         query = query.filter(InventoryMovement.movement_type == movement_type)
 
     if keyword:
@@ -1503,8 +1536,8 @@ def inventory_history(
     total_pages = max(1, ceil(total_count / per_page))
     history_groups = grouped[(page - 1) * per_page: page * per_page]
     summary = {
-        "inbound": sum(1 for row in rows if row.movement_type == "IN"),
-        "outbound": sum(1 for group in grouped if group["kind"] == "single" and group["row"].movement_type == "OUT"),
+        "inbound_qty": sum((row.qty or 0) for row in rows if row.movement_type == "IN"),
+        "outbound_qty": sum((row.qty or 0) for row in rows if row.movement_type == "OUT"),
         "set_jobs": len(set_groups),
         "set_count": sum(group["set_count"] for group in set_groups.values()),
         "lots": len({row.lot for row in rows if row.lot}),
@@ -1547,7 +1580,11 @@ def download_inventory_history_excel(
             "구분": row.category,
             "창고구분": row.warehouse_type,
             "등급": row.grade or "",
-            "유형": "입고" if row.movement_type == "IN" else "출고",
+            "유형": {
+                "IN": "입고",
+                "OUT": "출고",
+                "ADJUST": "수량 조정",
+            }.get(row.movement_type, row.movement_type or "기타"),
             "수량": row.qty,
             "LOT": row.lot or "",
             "검사원": row.inspector or "",
@@ -1563,6 +1600,7 @@ def download_inventory_history_excel(
     output = BytesIO()
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="수불 재고 입출고 이력")
         df.to_excel(writer, index=False, sheet_name="History")
 
     output.seek(0)
@@ -1800,6 +1838,7 @@ def download_inventory_excel(request: Request, db: Session = Depends(get_db)):
     output = BytesIO()
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="수불 재고 현황")
         summary_df.to_excel(writer, index=False, sheet_name="재고 요약")
         detail_df.to_excel(writer, index=False, sheet_name="원자재 LOT 상세")
         summary_sheet = writer.sheets["재고 요약"]
@@ -1841,6 +1880,7 @@ def download_inventory_lot_upload_template():
     )
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="원자재 LOT 업로드 예시")
         sample.to_excel(writer, index=False, sheet_name="원자재 LOT 등록")
         sheet = writer.sheets["원자재 LOT 등록"]
         widths = {"A": 20, "B": 12, "C": 24, "D": 12, "E": 18}
@@ -2024,8 +2064,9 @@ async def upload_inventory_lot_excel(
 ):
     """Register raw-material LOT balances from a dedicated Excel sheet.
 
-    Required columns: 품목코드, Grade, LOT, 수량. 수량 is treated as inbound
-    stock, matching the existing single LOT registration flow.
+    Required columns: 품목코드, Grade, LOT, 수량. The sheet represents the
+    current LOT balance. Re-uploading the same balance must therefore be
+    idempotent, and total stock grows only when the LOT sum exceeds it.
     """
     try:
         df = pd.read_excel(file.file)
@@ -2108,10 +2149,36 @@ async def upload_inventory_lot_excel(
         prepared.append((item, lot[:100], qty, received_date))
 
     username = current_user(request)
+    item_totals_before = {item.id: item.qty or 0 for item, _, _, _ in prepared}
     for item, lot, qty, received_date in prepared:
-        add_to_inventory_lot(db, item, lot, qty, received_date)
-        if qty > 0:
-            item.qty = (item.qty or 0) + qty
+        lot_row = inventory_lot_row(db, item, lot)
+        if lot_row is None:
+            lot_row = InventoryLot(
+                inventory_id=item.id,
+                item_code=item.item_code,
+                warehouse_type=item.warehouse_type,
+                grade=item.grade,
+                lot=lot,
+                qty=0,
+            )
+            db.add(lot_row)
+        lot_row.qty = qty
+        if received_date and (
+            lot_row.first_received_date is None
+            or received_date < lot_row.first_received_date
+        ):
+            lot_row.first_received_date = received_date
+
+    db.flush()
+    increased_qty = 0
+    prepared_items = {item.id: item for item, _, _, _ in prepared}
+    for item_id, item in prepared_items.items():
+        before_qty = item_totals_before[item_id]
+        after_qty = max(before_qty, tracked_lot_qty(db, item_id))
+        delta = after_qty - before_qty
+        item.qty = after_qty
+        increased_qty += delta
+        if delta > 0:
             db.add(
                 InventoryMovement(
                     item_code=item.item_code,
@@ -2119,17 +2186,15 @@ async def upload_inventory_lot_excel(
                     category=item.category,
                     warehouse_type=item.warehouse_type,
                     movement_type="IN",
-                    qty=qty,
+                    qty=delta,
                     user=username,
-                    source="LOT 엑셀 업로드",
-                    lot=lot,
-                    first_received_date=received_date,
+                    source="LOT 엑셀 업로드 (LOT 합계 부족분 반영)",
                 )
             )
 
     db.commit()
     total_qty = sum(qty for _, _, qty, _ in prepared)
-    message = f"LOT {len(prepared)}건 등록 / 입고 {total_qty} EA"
+    message = f"LOT {len(prepared)}건 잔량 등록 / 총재고 증가 {increased_qty} EA"
     request.state.access_log_detail = message
     save_log(
         user=username,
@@ -2175,7 +2240,19 @@ async def upload_inventory_excel(
     has_category_col = "구분" in df.columns
     has_lot_col = "LOT" in df.columns
     has_grade_col = "Grade" in df.columns
-    has_qty_col = "수량" in df.columns
+    # 재고 현황 다운로드 파일은 총재고를 "전체수량"으로 표시한다.
+    # 기존 업로드 양식의 "수량"도 계속 허용하되, 어느 열도 없으면
+    # 0으로 덮어쓰지 말고 업로드를 중단한다.
+    qty_column = next(
+        (column for column in ("전체수량", "수량") if column in df.columns),
+        None,
+    )
+    if qty_column is None:
+        return inventory_upload_error(
+            request,
+            "전체수량(또는 기존 수량) 컬럼이 없습니다.",
+            "INVENTORY_UPLOAD_EXCEL",
+        )
 
     for row_number, (_, row) in enumerate(df.iterrows(), start=2):
 
@@ -2198,11 +2275,11 @@ async def upload_inventory_excel(
         )
 
         try:
-            qty = parse_excel_quantity(row["수량"]) if has_qty_col else 0
+            qty = parse_excel_quantity(row[qty_column])
         except ValueError:
             return inventory_upload_error(
                 request,
-                f"엑셀 {row_number}행의 수량 값이 올바르지 않습니다: {row['수량']}",
+                f"엑셀 {row_number}행의 전체 수량 값이 올바르지 않습니다: {row[qty_column]}",
                 "INVENTORY_UPLOAD_EXCEL",
             )
 
@@ -2251,6 +2328,16 @@ async def upload_inventory_excel(
         )
 
         if existing:
+
+            validation_error = validate_total_qty_against_lots(
+                db, existing, qty, category=category
+            )
+            if validation_error:
+                return inventory_upload_error(
+                    request,
+                    f"엑셀 {row_number}행 {item_code}: {validation_error}",
+                    "INVENTORY_UPLOAD_EXCEL",
+                )
 
             existing.item_name = item_name
             existing.category = category

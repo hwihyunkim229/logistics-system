@@ -713,7 +713,7 @@ th input[type="checkbox"]{
             <div class="bulk-apply-wrapper">
                 <button onclick="toggleBulkMenu()" class="action-btn" id="bulkApplyBtn" disabled>일괄 적용 ▾</button>
                 <div id="bulkApplyMenu" class="bulk-menu">
-                    <div onclick="selectBulkMenu('qty')">수량</div>
+                    <div onclick="selectBulkMenu('qty')">전체 수량</div>
                     {% if not raw_material_view %}<div onclick="selectBulkMenu('lot')">LOT</div>{% endif %}
                     <div onclick="selectBulkMenu('note')">비고</div>
                 </div>
@@ -738,7 +738,7 @@ th input[type="checkbox"]{
                 <th>등급</th>
                 {% endif %}
                 <th>Rev</th>
-                <th>수량</th>
+                <th>전체 수량</th>
                 <th>비고</th>
             </tr>
             </thead>
@@ -889,7 +889,7 @@ th input[type="checkbox"]{
         <h3>원자재 LOT 엑셀 업로드</h3>
         <div class="lot-upload-guide">
             먼저 예시 파일을 내려받아 <b>품목코드, Grade, LOT, 수량</b>을 입력하세요.<br>
-            수량은 해당 LOT와 원자재 총재고에 입고로 반영됩니다.
+            수량은 해당 LOT의 현재 잔량으로 대체되며, LOT 합계가 총재고보다 클 때만 부족분이 총재고에 반영됩니다.
         </div>
         <button type="button" onclick="location.href='/inventory/lot-upload-template'">⬇ 예시 파일 다운로드</button>
         <input type="file" id="lotExcelFile" accept=".xlsx,.xls" style="margin-top:14px;">
@@ -982,7 +982,7 @@ th input[type="checkbox"]{
         <label style="font-size:13px;color:#666;">Rev (미입력 시 자동 조회)</label>
         <input type="text" id="addRev">
 
-        <label style="font-size:13px;color:#666;">수량</label>
+        <label style="font-size:13px;color:#666;">전체 수량</label>
         <input type="number" id="addQty" value="0">
 
         <label style="font-size:13px;color:#666;">비고</label>
@@ -997,7 +997,7 @@ th input[type="checkbox"]{
 
 <div id="bulkQtyModal" class="modal">
     <div class="modal-content">
-        <h3>수량 일괄 수정</h3>
+        <h3>전체 수량 일괄 수정</h3>
         <input type="number" id="bulkQtyValue">
         <div class="modal-buttons">
             <button onclick="applyBulkQty()">적용</button>
@@ -1296,11 +1296,18 @@ document.querySelectorAll(".editable-cell").forEach(cell => {
             return;
         }
 
-        await fetch("/inventory/update-field", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: this.dataset.id, field: field, value: value })
-        });
+        try{
+            const response = await fetch("/inventory/update-field", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: this.dataset.id, field: field, value: value })
+            });
+            const result = await response.json();
+            if(!response.ok){ throw new Error(result.message || "수정에 실패했습니다."); }
+        }catch(err){
+            this.innerText = this.dataset.originalValue ?? "";
+            wfAlert(err.message);
+        }
     });
 });
 
@@ -1395,13 +1402,18 @@ function closeBulkQtyModal(){
 async function applyBulkQty(){
     const qty = document.getElementById("bulkQtyValue").value;
 
-    await fetch("/inventory/bulk-update-qty", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: getSelectedIds(), qty: qty })
-    });
-
-    location.reload();
+    try{
+        const response = await fetch("/inventory/bulk-update-qty", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids: getSelectedIds(), qty: qty })
+        });
+        const result = await response.json();
+        if(!response.ok){ throw new Error(result.message || "일괄 수정에 실패했습니다."); }
+        location.reload();
+    }catch(err){
+        wfAlert(err.message);
+    }
 }
 
 function openBulkNoteModal(){

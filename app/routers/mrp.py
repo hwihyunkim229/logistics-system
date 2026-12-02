@@ -30,7 +30,7 @@ from app.models.material_master import MaterialMaster
 from app.models.material_note import MaterialNote
 from calendar import monthcalendar
 from app.utils.logger import save_log
-from app.utils.downloads import download_content_disposition
+from app.utils.downloads import download_content_disposition, set_excel_metadata
 from app.utils.item_codes import normalize_item_code
 from zoneinfo import ZoneInfo
 
@@ -1673,7 +1673,7 @@ def download_bom(
         output,
         engine="openpyxl"
     ) as writer:
-
+        set_excel_metadata(writer.book, title="BOM")
         df.to_excel(
             writer,
             index=False,
@@ -2363,6 +2363,7 @@ def download_production_plan(
 ):
 
     wb = Workbook()
+    set_excel_metadata(wb, title="생산계획")
     ws = wb.active
 
     ws.title = "생산계획"
@@ -2920,6 +2921,7 @@ def download_monthly_mrp_result(
     )
 
     wb = Workbook()
+    set_excel_metadata(wb, title="월별 예상재고")
     ws = wb.active
     ws.title = "월별 예상재고"
     ws.sheet_view.showGridLines = False
@@ -3122,6 +3124,7 @@ def download_mrp_result(
     )
 
     wb = Workbook()
+    set_excel_metadata(wb, title="MRP Result")
     ws = wb.active
     ws.title = "MRP Result"
 
@@ -3558,7 +3561,7 @@ def download_material_master(
         output,
         engine="openpyxl"
     ) as writer:
-
+        set_excel_metadata(writer.book, title="Material Master")
         pd.DataFrame(data).to_excel(
             writer,
             index=False,

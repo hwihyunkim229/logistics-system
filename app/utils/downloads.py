@@ -2,6 +2,17 @@ from datetime import datetime
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+EXCEL_CREATOR = "user"
+
+
+def set_excel_metadata(workbook, *, title: str = ""):
+    """Apply product-owned metadata instead of openpyxl's default author."""
+    workbook.properties.creator = EXCEL_CREATOR
+    workbook.properties.lastModifiedBy = EXCEL_CREATOR
+    if title:
+        workbook.properties.title = title
+    return workbook
+
 def dated_filename(label: str, extension: str = "xlsx") -> str:
     today = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
     safe_label = "".join(

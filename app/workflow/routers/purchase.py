@@ -20,7 +20,7 @@ from app.workflow.models.workflow_stage import (
     get_stage_name,
 )
 from app.workflow.config import ITEM_LIST
-from app.utils.downloads import download_content_disposition
+from app.utils.downloads import download_content_disposition, set_excel_metadata
 
 router = APIRouter(
     prefix="/workflow/purchase",
@@ -442,6 +442,7 @@ def delete_workflow(
 def download_template():
 
     wb = Workbook()
+    set_excel_metadata(wb, title="Workflow Upload")
     ws = wb.active
     ws.title = "Workflow Upload"
 

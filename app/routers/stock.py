@@ -29,7 +29,7 @@ from app.models.inventory import Inventory
 from app.models.material_master import MaterialMaster
 from app.models.material_note import MaterialNote
 from app.utils.logger import save_log
-from app.utils.downloads import dated_filename, download_content_disposition
+from app.utils.downloads import dated_filename, download_content_disposition, set_excel_metadata
 from app.utils.item_codes import normalize_item_code
 from app.utils.timezone import format_kst
 from app.utils.timezone import utc_now_naive
@@ -802,7 +802,7 @@ def download_stock_excel(
         output,
         engine="openpyxl"
     ) as writer:
-
+        set_excel_metadata(writer.book, title="가계상 재고 현황")
         summary_df.to_excel(writer, index=False, sheet_name="재고 요약")
         detail_df.to_excel(writer, index=False, sheet_name="원자재 LOT 상세")
         summary_sheet = writer.sheets["재고 요약"]
@@ -837,6 +837,7 @@ def download_stock_lot_upload_template():
     sample = pd.DataFrame([{"품목코드": "RAW-001", "Grade": "A", "LOT": "LOT-20261103-01", "수량": 100, "최초 입고일자": "2026-11-03", "검사원": "quality01"}])
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="가계상 원자재 LOT 업로드 예시")
         sample.to_excel(writer, index=False, sheet_name="가계상 원자재 LOT 등록")
         sheet = writer.sheets["가계상 원자재 LOT 등록"]
         for column, width in {"A": 20, "B": 12, "C": 24, "D": 12, "E": 18, "F": 16}.items():
@@ -880,22 +881,32 @@ async def upload_stock_lot_excel(request: Request, file: UploadFile = File(...),
             return JSONResponse({"status": "error", "message": f"엑셀 {row_number}행에 해당하는 원자재가 없습니다: {item_code} / {grade}"}, status_code=400)
         prepared.append((item, lot[:100], qty, received_date, inspector_name[:100]))
     username = current_user(request)
+    item_totals_before = {item.id: item.qty or 0 for item, _, _, _, _ in prepared}
     for item, lot, qty, received_date, inspector_name in prepared:
         lot_row = stock_lot_row(db, item, lot)
         if lot_row is None:
             lot_row = StockLot(stock_id=item.id, item_code=item.item_code, grade=item.grade, lot=lot, qty=0)
             db.add(lot_row)
-        lot_row.qty = (lot_row.qty or 0) + qty
+        lot_row.qty = qty
         if received_date and not lot_row.first_received_date:
             lot_row.first_received_date = received_date
         if inspector_name:
             lot_row.inspector = inspector_name
-        if qty > 0:
-            item.qty = (item.qty or 0) + qty
-            db.add(StockMovement(item_code=item.item_code, item_name=item.item_name, category=item.category, movement_type="IN", qty=qty, user=username, source="LOT 엑셀 업로드", grade=item.grade, lot=lot, inspector=inspector_name, first_received_date=received_date))
+    db.flush()
+    increased_qty = 0
+    prepared_items = {item.id: item for item, _, _, _, _ in prepared}
+    for item_id, item in prepared_items.items():
+        before_qty = item_totals_before[item_id]
+        tracked_qty = db.query(func.coalesce(func.sum(StockLot.qty), 0)).filter(StockLot.stock_id == item_id).scalar() or 0
+        after_qty = max(before_qty, int(tracked_qty))
+        delta = after_qty - before_qty
+        item.qty = after_qty
+        increased_qty += delta
+        if delta > 0:
+            db.add(StockMovement(item_code=item.item_code, item_name=item.item_name, category=item.category, movement_type="IN", qty=delta, user=username, source="LOT 엑셀 업로드 (LOT 합계 부족분 반영)", grade=item.grade))
     db.commit()
     total_qty = sum(qty for _, _, qty, _, _ in prepared)
-    message = f"LOT {len(prepared)}건 등록 / 입고 {total_qty} EA"
+    message = f"LOT {len(prepared)}건 잔량 등록 / 총재고 증가 {increased_qty} EA"
     save_log(user=username, product=STOCK_LOG_PRODUCT, action="STOCK_LOT_UPLOAD_EXCEL", detail=f"가계상 원자재 LOT 엑셀 업로드: {message}")
     return {"status": "success", "created": len(prepared), "qty": total_qty, "message": message}
 
@@ -1335,10 +1346,9 @@ def download_history_excel(
         suffix=".xlsx"
     )
 
-    df.to_excel(
-        temp_file.name,
-        index=False
-    )
+    with pd.ExcelWriter(temp_file.name, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="가계상 재고 입출고 이력")
+        df.to_excel(writer, index=False)
 
     save_log(
         user=current_user(request),

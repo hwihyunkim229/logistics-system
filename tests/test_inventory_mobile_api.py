@@ -15,6 +15,9 @@ from app.database import Base
 from app.models.inventory import Inventory
 from app.models.inventory_movement import InventoryMovement
 from app.models.inventory_lot import InventoryLot
+from app.models.stock import Stock
+from app.models.stock_lot import StockLot
+from app.models.stock_movement import StockMovement
 from app.routers.inventory import (
     InventoryMovementRequest,
     inventory_mobile_history,
@@ -26,6 +29,7 @@ from app.routers.inventory import (
     inventory_move_out,
     update_inventory_field,
 )
+from app.routers.stock import upload_stock_lot_excel
 
 
 def request_with_session():
@@ -49,7 +53,10 @@ class InventoryMobileApiTests(unittest.TestCase):
         )
         Base.metadata.create_all(
             engine,
-            tables=[Inventory.__table__, InventoryMovement.__table__, InventoryLot.__table__],
+            tables=[
+                Inventory.__table__, InventoryMovement.__table__, InventoryLot.__table__,
+                Stock.__table__, StockMovement.__table__, StockLot.__table__,
+            ],
         )
         self.db = sessionmaker(bind=engine)()
         self.item = Inventory(
@@ -93,6 +100,7 @@ class InventoryMobileApiTests(unittest.TestCase):
             request_with_session(),
             item_code="ITEM-001",
             lot="LOT-01",
+            grade="",
             warehouse_type="창고재고",
             keyword="",
             limit=50,
@@ -212,7 +220,7 @@ class InventoryMobileApiTests(unittest.TestCase):
         self.assertEqual(self.db.query(InventoryLot).filter_by(lot="LOT-NEW").one().qty, 3)
 
     @patch("app.routers.inventory.save_log")
-    def test_lot_excel_upload_registers_raw_material_lot_and_inbound_stock(self, _save_log):
+    def test_lot_excel_upload_registers_balance_without_doubling_total(self, _save_log):
         stream = BytesIO()
         pd.DataFrame(
             [{
@@ -235,11 +243,49 @@ class InventoryMobileApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.db.refresh(self.item)
-        self.assertEqual(self.item.qty, 14)
+        self.assertEqual(self.item.qty, 10)
         lot = self.db.query(InventoryLot).filter_by(lot="LOT-EXCEL").one()
         self.assertEqual(lot.qty, 4)
         self.assertEqual(lot.first_received_date.isoformat(), "2026-10-07")
-        self.assertEqual(self.db.query(InventoryMovement).filter_by(lot="LOT-EXCEL").one().qty, 4)
+        self.assertEqual(self.db.query(InventoryMovement).filter_by(source="LOT 엑셀 업로드 (LOT 합계 부족분 반영)").count(), 0)
+
+    @patch("app.routers.stock.save_log")
+    def test_stock_lot_excel_upload_is_idempotent(self, _save_log):
+        item = Stock(
+            item_code="STOCK-001",
+            item_name="가계상 테스트 품목",
+            category="원자재",
+            grade="A",
+            rev="R1",
+            qty=10,
+        )
+        self.db.add(item)
+        self.db.commit()
+
+        def upload():
+            stream = BytesIO()
+            pd.DataFrame([{
+                "품목코드": "STOCK-001",
+                "Grade": "A",
+                "LOT": "LOT-STOCK",
+                "수량": 10,
+            }]).to_excel(stream, index=False)
+            stream.seek(0)
+            return asyncio.run(
+                upload_stock_lot_excel(
+                    request_with_session(),
+                    UploadFile(filename="stock-lots.xlsx", file=stream),
+                    self.db,
+                )
+            )
+
+        upload()
+        upload()
+
+        self.db.refresh(item)
+        self.assertEqual(item.qty, 10)
+        self.assertEqual(self.db.query(StockLot).filter_by(lot="LOT-STOCK").one().qty, 10)
+        self.assertEqual(self.db.query(StockMovement).count(), 0)
 
     @patch("app.routers.inventory.save_log")
     def test_lot_register_allows_empty_quantity(self, _save_log):

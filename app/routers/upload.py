@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 import io
 import re
 from app.utils.logger import save_log
-from app.utils.downloads import download_content_disposition
+from app.utils.downloads import download_content_disposition, set_excel_metadata
 from app.models.product_category import ProductCategory
 from app.models.inventory import Inventory
 from app.models.stock import Stock
@@ -99,9 +99,9 @@ def global_search(
             global_results.append({"domain": domain, "title": str(getattr(row, title_field, "") or "-"), "meta": meta(row), "url": url(row)})
 
     encoded_q = quote(q.strip(), safe="")
-    add_results("inventory", Inventory, ["item_code", "item_name", "warehouse_type", "lot", "grade", "rev", "note"], "수불 재고", "item_name", lambda r: f"{r.item_code} · {r.warehouse_type} · {r.qty or 0} EA", lambda r: f"/inventory?keyword={encoded_q}&highlight={encoded_q}")
-    add_results("stock", Stock, ["item_code", "item_name", "grade", "rev", "category"], "가계상 재고", "item_name", lambda r: f"{r.item_code} · {r.category} · {r.qty or 0} EA", lambda r: f"/stock?category={quote(r.category or '', safe='')}&keyword={encoded_q}&highlight={encoded_q}")
-    add_results("rental", RentalStock, ["item_code", "item_name", "category"], "대여 재고", "item_name", lambda r: f"{r.item_code} · {r.category} · {r.qty or 0} EA", lambda r: f"/rental?category={quote(r.category or '', safe='')}&keyword={encoded_q}")
+    add_results("inventory", Inventory, ["item_code", "item_name", "warehouse_type", "lot", "grade", "rev", "note"], "수불 재고", "item_name", lambda r: f"{r.item_code} · {r.warehouse_type} · {r.qty or 0} EA", lambda r: f"/inventory?keyword={quote(r.item_code or '', safe='')}")
+    add_results("stock", Stock, ["item_code", "item_name", "grade", "rev", "category"], "가계상 재고", "item_name", lambda r: f"{r.item_code} · {r.category} · {r.qty or 0} EA", lambda r: f"/stock?category={quote(r.category or '', safe='')}&keyword={quote(r.item_code or '', safe='')}")
+    add_results("rental", RentalStock, ["item_code", "item_name", "category"], "대여 재고", "item_name", lambda r: f"{r.item_code} · {r.category} · {r.qty or 0} EA", lambda r: f"/rental?category={quote(r.category or '', safe='')}&keyword={quote(r.item_code or '', safe='')}")
     add_results("workflow", WorkflowItem, ["workflow_no", "item_code", "item_name", "lot", "rev", "service_type", "status"], "업무 흐름", "item_name", lambda r: f"{r.workflow_no} · {r.lot or '-'} · {r.status}", lambda r: f"/workflow/dashboard?highlight={quote(r.workflow_no or '', safe='')}")
     add_results("bom", BOM, ["product_name", "component_code", "component_name"], "BOM", "component_name", lambda r: f"{r.product_name} · {r.component_code} · 소요 {r.qty}", lambda r: f"/mrp/bom?highlight={encoded_q}")
     add_results("production_plan", ProductionPlan, ["product_name", "plan_qty"], "생산 계획", "product_name", lambda r: f"{r.plan_date or '-'} · {r.plan_qty or 0} EA", lambda r: f"/mrp/production-plan?highlight={encoded_q}")
@@ -1133,10 +1133,9 @@ def download_excel(
 
     output = io.BytesIO()
 
-    df.to_excel(
-        output,
-        index=False
-    )
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="입고 이력")
+        df.to_excel(writer, index=False)
 
     output.seek(0)
 
@@ -1229,10 +1228,9 @@ def download_search_excel(
 
     output = io.BytesIO()
 
-    df.to_excel(
-        output,
-        index=False
-    )
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="출고 이력")
+        df.to_excel(writer, index=False)
 
     output.seek(0)
 

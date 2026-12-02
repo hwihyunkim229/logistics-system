@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from passlib.context import CryptContext
 from app.utils.logger import save_log
-from app.utils.downloads import download_content_disposition
+from app.utils.downloads import download_content_disposition, set_excel_metadata
 from app.database import SessionLocal
 from app.models.user import User
 from app.models.activity_log import ActivityLog
@@ -518,10 +518,9 @@ def export_activity_excel(
 
     output = io.BytesIO()
 
-    df.to_excel(
-        output,
-        index=False
-    )
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        set_excel_metadata(writer.book, title="활동 로그")
+        df.to_excel(writer, index=False)
 
     output.seek(0)
 
