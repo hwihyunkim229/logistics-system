@@ -29,7 +29,7 @@ from app.routers.inventory import (
     inventory_move_out,
     update_inventory_field,
 )
-from app.routers.stock import upload_stock_lot_excel
+from app.routers.stock import update_qty as update_stock_qty, upload_stock_lot_excel
 
 
 def request_with_session():
@@ -286,6 +286,27 @@ class InventoryMobileApiTests(unittest.TestCase):
         self.assertEqual(item.qty, 10)
         self.assertEqual(self.db.query(StockLot).filter_by(lot="LOT-STOCK").one().qty, 10)
         self.assertEqual(self.db.query(StockMovement).count(), 0)
+
+    @patch("app.routers.stock.save_log")
+    def test_stock_total_cannot_be_reduced_below_lot_balance(self, _save_log):
+        item = Stock(
+            item_code="STOCK-LOT-001",
+            item_name="가계상 LOT 품목",
+            category="원자재",
+            grade="A",
+            qty=20,
+        )
+        self.db.add(item)
+        self.db.flush()
+        self.db.add(StockLot(stock_id=item.id, item_code=item.item_code, grade="A", lot="LOT-01", qty=15))
+        self.db.commit()
+
+        response = asyncio.run(update_stock_qty(request_with_session(), {"id": item.id, "qty": 14}, self.db))
+
+        self.assertEqual(response.status_code, 400)
+        self.db.refresh(item)
+        self.assertEqual(item.qty, 20)
+        self.assertEqual(self.db.query(StockMovement).filter_by(item_code=item.item_code).count(), 0)
 
     @patch("app.routers.inventory.save_log")
     def test_lot_register_allows_empty_quantity(self, _save_log):

@@ -17,6 +17,7 @@ from app.models.stock import Stock
 from app.models.stock_movement import StockMovement
 from app.models.stock_lot import StockLot
 import pandas as pd
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from app.models.item_master import ItemMaster
 from app.models.item_master_history import ItemMasterHistory
@@ -85,6 +86,43 @@ def stock_lot_row(db, item, lot):
     if not lot:
         return None
     return db.query(StockLot).filter(StockLot.stock_id == item.id, StockLot.lot == lot).first()
+
+
+def tracked_stock_lot_qty(db, stock_id):
+    return int(db.query(func.coalesce(func.sum(StockLot.qty), 0)).filter(StockLot.stock_id == stock_id).scalar() or 0)
+
+
+def validate_stock_total_qty_against_lots(db, item, total_qty, category=None):
+    if total_qty < 0:
+        return "전체 수량은 0 이상이어야 합니다."
+    if (category or item.category) != "원자재":
+        return None
+    lot_qty = tracked_stock_lot_qty(db, item.id)
+    if total_qty < lot_qty:
+        return f"전체 수량은 LOT 관리수량({lot_qty} EA)보다 작을 수 없습니다. LOT별 수량을 먼저 조정해주세요."
+    return None
+
+
+def parse_stock_excel_quantity(value):
+    if pd.isna(value):
+        return 0
+    text = str(value).strip().replace(",", "")
+    if text in {"", "-", "–", "—"}:
+        return 0
+    try:
+        number = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("숫자로 변환할 수 없는 수량") from exc
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError("수량은 정수여야 합니다")
+    return int(number)
+
+
+def stock_upload_error(request, message):
+    request.state.access_log_result = "실패"
+    request.state.access_log_detail = message
+    save_log(user=current_user(request), product=STOCK_LOG_PRODUCT, action="STOCK_UPLOAD_EXCEL", detail=f"실패: {message}")
+    return JSONResponse({"status": "error", "message": message}, status_code=400)
 
 
 @router.get("/stock/mobile/items")
@@ -671,7 +709,7 @@ def stock_history(
     per_page = 50
 
     query = db.query(StockMovement)
-    if movement_type in {"IN", "OUT"}:
+    if movement_type in {"IN", "OUT", "ADJUST"}:
         query = query.filter(StockMovement.movement_type == movement_type)
 
     if keyword:
@@ -716,8 +754,6 @@ def stock_history(
             "history": history,
             "total_count": total_count,
             "summary": {
-                "inbound": sum(1 for row in all_rows if row.movement_type == "IN"),
-                "outbound": sum(1 for row in all_rows if row.movement_type == "OUT"),
                 "in_qty": sum(row.qty or 0 for row in all_rows if row.movement_type == "IN"),
                 "out_qty": sum(row.qty or 0 for row in all_rows if row.movement_type == "OUT"),
                 "set_jobs": len({row.request_id for row in all_rows if row.request_id}),
@@ -1027,13 +1063,24 @@ async def upload_stock_excel(
     db: Session = Depends(get_db)
 ):
 
-    df = pd.read_excel(file.file)
+    try:
+        df = pd.read_excel(file.file)
+    except Exception as exc:
+        return stock_upload_error(request, f"엑셀 파일을 읽을 수 없습니다. ({type(exc).__name__})")
+
+    for column in ("품목코드", "구분", "등급"):
+        if column not in df.columns:
+            return stock_upload_error(request, f"{column} 컬럼이 없습니다.")
+
+    qty_column = next((column for column in ("전체수량", "수량") if column in df.columns), None)
+    if qty_column is None:
+        return stock_upload_error(request, "전체수량(또는 기존 수량) 컬럼이 없습니다.")
 
     created = 0
     updated = 0
     skipped = 0
 
-    for _, row in df.iterrows():
+    for row_number, (_, row) in enumerate(df.iterrows(), start=2):
 
         item_code = normalize_item_code(
             row["품목코드"]
@@ -1047,9 +1094,12 @@ async def upload_stock_excel(
             row["등급"]
         ).strip()
 
-        qty = int(
-            row["수량"]
-        ) if pd.notna(row["수량"]) else 0
+        try:
+            qty = parse_stock_excel_quantity(row[qty_column])
+        except ValueError:
+            return stock_upload_error(request, f"엑셀 {row_number}행의 전체 수량 값이 올바르지 않습니다: {row[qty_column]}")
+        if qty < 0:
+            return stock_upload_error(request, f"엑셀 {row_number}행 {item_code}: 전체 수량은 0 이상이어야 합니다.")
 
         master = (
             db.query(ItemMaster)
@@ -1074,6 +1124,10 @@ async def upload_stock_excel(
         )
 
         if stock:
+
+            validation_error = validate_stock_total_qty_against_lots(db, stock, qty, category=category)
+            if validation_error:
+                return stock_upload_error(request, f"엑셀 {row_number}행 {item_code}: {validation_error}")
 
             stock.item_name = master.item_name
             stock.rev = master.rev
@@ -1140,11 +1194,19 @@ async def update_qty(
             "status":"error"
         }
 
-    old_qty = item.qty
+    old_qty = item.qty or 0
 
-    new_qty = int(
-        data["qty"]
-    )
+    try:
+        new_qty = int(data["qty"])
+    except (TypeError, ValueError):
+        return JSONResponse({"status": "error", "message": "숫자만 입력 가능합니다."}, status_code=400)
+
+    validation_error = validate_stock_total_qty_against_lots(db, item, new_qty)
+    if validation_error:
+        return JSONResponse({"status": "error", "message": validation_error}, status_code=400)
+
+    if new_qty == old_qty:
+        return JSONResponse({"status": "success", "changed": False})
 
     item.qty = new_qty
 
@@ -1155,7 +1217,7 @@ async def update_qty(
             category=item.category,
             movement_type="ADJUST",
             qty=new_qty - old_qty,
-            user="admin",
+            user=current_user(request),
             source="manual_edit"
         )
     )
@@ -1251,7 +1313,10 @@ async def bulk_update_qty(
 ):
 
     ids = data["ids"]
-    qty = int(data["qty"])
+    try:
+        qty = int(data["qty"])
+    except (TypeError, ValueError):
+        return JSONResponse({"status": "error", "message": "숫자만 입력 가능합니다."}, status_code=400)
 
     items = (
         db.query(Stock)
@@ -1261,9 +1326,28 @@ async def bulk_update_qty(
         .all()
     )
 
+    violations = []
     for item in items:
+        validation_error = validate_stock_total_qty_against_lots(db, item, qty)
+        if validation_error:
+            violations.append(f"{item.item_code}: {validation_error}")
+    if violations:
+        return JSONResponse({"status": "error", "message": "\n".join(violations[:10])}, status_code=400)
 
+    for item in items:
+        old_qty = item.qty or 0
+        if old_qty == qty:
+            continue
         item.qty = qty
+        db.add(StockMovement(
+            item_code=item.item_code,
+            item_name=item.item_name,
+            category=item.category,
+            movement_type="ADJUST",
+            qty=qty - old_qty,
+            user=current_user(request),
+            source="bulk_edit",
+        ))
 
     db.commit()
 
@@ -1310,10 +1394,11 @@ def download_history_excel(
             "구분":
                 row.category,
 
-            "유형":
-                "입고"
-                if row.movement_type == "IN"
-                else "출고",
+            "유형": (
+                "입고" if row.movement_type == "IN"
+                else "출고" if row.movement_type == "OUT"
+                else "수량 조정"
+            ),
 
             "수량":
                 row.qty,

@@ -694,7 +694,7 @@ th input[type="checkbox"]{
             <th>품명</th>
             <th>등급</th>
             <th>Rev</th>
-            <th>수량</th>
+            <th>전체 수량</th>
         </tr>
         </thead>
         <tbody>
@@ -1265,7 +1265,7 @@ document
                 return;
             }
 
-            await fetch(
+            const response = await fetch(
                 "/stock/update-qty",
                 {
                     method:"POST",
@@ -1278,6 +1278,11 @@ document
                     })
                 }
             );
+            const result = await response.json();
+            if(!response.ok || result.status !== "success"){
+                wfAlert(result.message || "수량을 변경하지 못했습니다.");
+                location.reload();
+            }
 
         }
     );
@@ -1371,7 +1376,7 @@ async function applyBulkQty(){
         )
         .value;
 
-    await fetch(
+    const response = await fetch(
         "/stock/bulk-update-qty",
         {
             method:"POST",
@@ -1384,6 +1389,11 @@ async function applyBulkQty(){
             })
         }
     );
+    const result = await response.json();
+    if(!response.ok || result.status !== "success"){
+        wfAlert(result.message || "수량을 변경하지 못했습니다.");
+        return;
+    }
     location.reload();
 }
 
